@@ -16,7 +16,6 @@ import {
   X,
 } from 'lucide-react';
 import { NIGERIAN_STATES, SUPPORT_CHOICES } from '../lib/nigerianData';
-import { getSupabaseBrowserClient, isSupabaseClientConfigured } from '../lib/supabaseClient';
 import type {
   ApplicantRecord,
   ApplicantStats,
@@ -31,20 +30,25 @@ interface AdminDashboardProps {
 
 type AdminTab = 'applicants' | 'selection' | 'audit';
 
-export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
-  const supabase = getSupabaseBrowserClient();
-  const clientConfigured = isSupabaseClientConfigured();
+const PASSCODE_STORAGE_KEY = 'helpmore_admin_passcode';
 
-  const [serverReady, setServerReady] = useState<boolean | null>(null);
-  const [sessionToken, setSessionToken] = useState<string | null>(null);
+export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
+  const [adminAuthRequired, setAdminAuthRequired] = useState(false);
+  const [passcodeToken, setPasscodeToken] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return window.sessionStorage.getItem(PASSCODE_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [adminUser, setAdminUser] = useState<{ id: string; email: string; role: string } | null>(
     null
   );
   const [authChecking, setAuthChecking] = useState(true);
 
-  // Login form state
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
+  // Optional passcode unlock state (only shown if ADMIN_PASSCODE env var is set)
+  const [passcodeInput, setPasscodeInput] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
 
@@ -93,66 +97,67 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
   const [selectionError, setSelectionError] = useState<string | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
 
-  const verifyServerAdmin = useCallback(async (accessToken: string) => {
-    const res = await fetch('/api/admin/me', {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errBody.error || 'Admin verification failed.');
-    }
-    const data = (await res.json()) as {
-      admin: { id: string; email: string; role: string };
-    };
-    setSessionToken(accessToken);
-    setAdminUser(data.admin);
-  }, []);
+  const authHeaders = useCallback(
+    (tokenOverride?: string): Record<string, string> => {
+      const tok = tokenOverride ?? passcodeToken;
+      return tok ? { Authorization: `Bearer ${tok}` } : {};
+    },
+    [passcodeToken]
+  );
+
+  const verifyServerAdmin = useCallback(
+    async (tokenOverride?: string) => {
+      const res = await fetch('/api/admin/me', {
+        headers: authHeaders(tokenOverride),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Admin verification failed.');
+      }
+      const data = (await res.json()) as {
+        admin: { id: string; email: string; role: string };
+        adminAuthRequired?: boolean;
+      };
+      setAdminAuthRequired(Boolean(data.adminAuthRequired));
+      setAdminUser(data.admin);
+    },
+    [authHeaders]
+  );
 
   useEffect(() => {
     let cancelled = false;
     const init = async () => {
       try {
-        const healthRes = await fetch('/api/health');
+        const healthRes = await fetch('/api/health', { cache: 'no-store' });
         if (healthRes.ok && !cancelled) {
-          const health = (await healthRes.json()) as { supabaseConfigured?: boolean };
-          setServerReady(Boolean(health.supabaseConfigured));
+          const health = (await healthRes.json()) as { adminAuthRequired?: boolean };
+          setAdminAuthRequired(Boolean(health.adminAuthRequired));
         }
       } catch {
         // ignore
       }
 
-      if (!supabase) {
-        if (!cancelled) setAuthChecking(false);
-        return;
-      }
-
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-
-      if (session?.access_token) {
-        try {
-          await verifyServerAdmin(session.access_token);
-        } catch (err) {
-          if (!cancelled) {
-            setLoginError(err instanceof Error ? err.message : 'Unauthorized account.');
-          }
-          await supabase.auth.signOut();
+      try {
+        await verifyServerAdmin();
+      } catch {
+        if (!cancelled) {
+          setAdminUser(null);
         }
+      } finally {
+        if (!cancelled) setAuthChecking(false);
       }
-      if (!cancelled) setAuthChecking(false);
     };
 
     void init();
     return () => {
       cancelled = true;
     };
-  }, [supabase, verifyServerAdmin]);
+  }, [verifyServerAdmin]);
 
   const loadStats = useCallback(async () => {
-    if (!sessionToken) return;
+    if (!adminUser) return;
     const res = await fetch('/api/admin/stats', {
-      headers: { Authorization: `Bearer ${sessionToken}` },
+      headers: authHeaders(),
     });
     if (!res.ok) return;
     const data = (await res.json()) as {
@@ -161,10 +166,10 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
     };
     setStats(data.stats);
     setBatches(data.batches);
-  }, [sessionToken]);
+  }, [adminUser, authHeaders]);
 
   const loadApplicants = useCallback(async () => {
-    if (!sessionToken) return;
+    if (!adminUser) return;
     setTableLoading(true);
     setDashboardError(null);
     try {
@@ -177,7 +182,7 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
         search: searchQuery,
       });
       const res = await fetch(`/api/admin/applicants?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${sessionToken}` },
+        headers: authHeaders(),
       });
       const payload = (await res.json()) as {
         items?: ApplicantRecord[];
@@ -195,12 +200,12 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
     } finally {
       setTableLoading(false);
     }
-  }, [sessionToken, page, pageSize, statusFilter, choiceFilter, stateFilter, searchQuery]);
+  }, [adminUser, authHeaders, page, pageSize, statusFilter, choiceFilter, stateFilter, searchQuery]);
 
   const loadAuditHistory = useCallback(async () => {
-    if (!sessionToken) return;
+    if (!adminUser) return;
     const res = await fetch('/api/admin/audit-history', {
-      headers: { Authorization: `Bearer ${sessionToken}` },
+      headers: authHeaders(),
     });
     if (!res.ok) return;
     const payload = (await res.json()) as {
@@ -209,53 +214,57 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
     };
     setBatches(payload.batches ?? []);
     setAuditLogs(payload.logs ?? []);
-  }, [sessionToken]);
+  }, [adminUser, authHeaders]);
 
   useEffect(() => {
-    if (!sessionToken || !adminUser) return;
+    if (!adminUser) return;
     void loadStats();
     void loadApplicants();
-  }, [sessionToken, adminUser, loadStats, loadApplicants]);
+  }, [adminUser, loadStats, loadApplicants]);
 
   useEffect(() => {
-    if (!sessionToken || !adminUser) return;
+    if (!adminUser) return;
     if (activeTab === 'audit' || activeTab === 'selection') {
       void loadAuditHistory();
     }
-  }, [activeTab, sessionToken, adminUser, loadAuditHistory]);
+  }, [activeTab, adminUser, loadAuditHistory]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!supabase || loggingIn) return;
+    if (loggingIn) return;
     setLoggingIn(true);
     setLoginError(null);
 
+    const trimmed = passcodeInput.trim();
     try {
-      const { data, error } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
-        password,
-      });
-      if (error || !data.session?.access_token) {
-        setLoginError(error?.message || 'Invalid email or password.');
-        return;
+      await verifyServerAdmin(trimmed);
+      setPasscodeToken(trimmed);
+      try {
+        window.sessionStorage.setItem(PASSCODE_STORAGE_KEY, trimmed);
+      } catch {
+        // ignore storage errors
       }
-      await verifyServerAdmin(data.session.access_token);
     } catch (err) {
-      setLoginError(err instanceof Error ? err.message : 'Admin authentication failed.');
-      await supabase.auth.signOut();
+      setLoginError(err instanceof Error ? err.message : 'Invalid admin passcode.');
     } finally {
       setLoggingIn(false);
     }
   };
 
   const handleSignOut = async () => {
-    if (supabase) {
-      await supabase.auth.signOut();
+    try {
+      window.sessionStorage.removeItem(PASSCODE_STORAGE_KEY);
+    } catch {
+      // ignore
     }
-    setSessionToken(null);
-    setAdminUser(null);
-    setStats(null);
-    setApplicants([]);
+    if (adminAuthRequired) {
+      setPasscodeToken('');
+      setAdminUser(null);
+      setStats(null);
+      setApplicants([]);
+    } else {
+      onNavigate('/');
+    }
   };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
@@ -265,12 +274,12 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
   };
 
   const openApplicantDetails = async (id: string) => {
-    if (!sessionToken) return;
+    if (!adminUser) return;
     setDetailLoading(true);
     setDisqualifyReason('');
     try {
       const res = await fetch(`/api/admin/applicants/${id}`, {
-        headers: { Authorization: `Bearer ${sessionToken}` },
+        headers: authHeaders(),
       });
       if (res.ok) {
         const data = (await res.json()) as { applicant: ApplicantRecord };
@@ -282,13 +291,13 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
   };
 
   const handleUpdateApplicantStatus = async (nextStatus: 'disqualified' | 'pending') => {
-    if (!sessionToken || !selectedApplicant || updatingStatus) return;
+    if (!adminUser || !selectedApplicant || updatingStatus) return;
     setUpdatingStatus(true);
     try {
       const res = await fetch(`/api/admin/applicants/${selectedApplicant.id}/status`, {
         method: 'PATCH',
         headers: {
-          Authorization: `Bearer ${sessionToken}`,
+          ...authHeaders(),
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -311,7 +320,7 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
 
   const handleRunSelection = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!sessionToken || runningSelection) return;
+    if (!adminUser || runningSelection) return;
     setRunningSelection(true);
     setSelectionError(null);
     setSelectionOutcome(null);
@@ -320,7 +329,7 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
       const res = await fetch('/api/admin/run-selection', {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${sessionToken}`,
+          ...authHeaders(),
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -362,7 +371,7 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
   };
 
   const handleExportCsv = async () => {
-    if (!sessionToken || exportingCsv) return;
+    if (!adminUser || exportingCsv) return;
     setExportingCsv(true);
     try {
       const params = new URLSearchParams({
@@ -371,7 +380,7 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
         state: stateFilter,
       });
       const res = await fetch(`/api/admin/export?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${sessionToken}` },
+        headers: authHeaders(),
       });
       if (!res.ok) {
         setDashboardError('CSV export failed.');
@@ -403,7 +412,7 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
     );
   }
 
-  // Unconfigured credentials or unauthenticated login view
+  // Passcode prompt only shown if ADMIN_PASSCODE is configured on server
   if (!adminUser) {
     return (
       <div className="max-w-lg mx-auto px-4 sm:px-6 py-12 sm:py-16 space-y-6">
@@ -414,68 +423,29 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
               <span>Authorized Admin Portal</span>
             </div>
             <h1 className="font-display text-2xl font-bold text-[#0E1A14]">
-              HELPMORE GLOBAL Admin Sign In
+              HELPMORE GLOBAL Admin Access
             </h1>
             <p className="text-sm text-[#4A5D52]">
-              Sign in with your Supabase Auth administrator account. Access is verified against the{' '}
-              <code className="font-mono text-xs">admin_users</code> table and Row Level Security.
+              Enter your configured admin passcode to view applications and selection controls.
             </p>
           </div>
 
-          {(!clientConfigured || serverReady === false) && (
-            <div className="p-4 rounded-xl border border-[#F59E0B]/40 bg-[#FEF3C7] text-[#92400E] text-xs sm:text-sm space-y-2">
-              <p className="font-semibold">Supabase Configuration Required</p>
-              <ul className="list-disc pl-4 space-y-1">
-                <li>
-                  Frontend: <code className="font-mono">VITE_SUPABASE_URL</code> and{' '}
-                  <code className="font-mono">VITE_SUPABASE_ANON_KEY</code>
-                </li>
-                <li>
-                  Server-only: <code className="font-mono">SUPABASE_URL</code> and{' '}
-                  <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code>
-                </li>
-                <li>
-                  Apply SQL migrations in <code className="font-mono">supabase/migrations/</code>{' '}
-                  and add your Auth user UUID to <code className="font-mono">public.admin_users</code>.
-                </li>
-              </ul>
-            </div>
-          )}
-
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
-              <label htmlFor="adminEmail" className="block text-sm font-medium text-[#0E1A14] mb-1.5">
-                Admin Email
-              </label>
-              <input
-                id="adminEmail"
-                type="email"
-                required
-                autoComplete="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="admin@helpmoreglobal.org"
-                disabled={!clientConfigured}
-                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-[#DDE7E1] text-sm focus:outline-none focus:ring-2 focus:ring-[#0A6838]/25 focus:border-[#0A6838] disabled:bg-[#F8FAF9]"
-              />
-            </div>
-
-            <div>
               <label
-                htmlFor="adminPassword"
+                htmlFor="adminPasscode"
                 className="block text-sm font-medium text-[#0E1A14] mb-1.5"
               >
-                Password
+                Admin Passcode
               </label>
               <input
-                id="adminPassword"
+                id="adminPasscode"
                 type="password"
                 required
                 autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                disabled={!clientConfigured}
-                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-[#DDE7E1] text-sm focus:outline-none focus:ring-2 focus:ring-[#0A6838]/25 focus:border-[#0A6838] disabled:bg-[#F8FAF9]"
+                value={passcodeInput}
+                onChange={(e) => setPasscodeInput(e.target.value)}
+                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-[#DDE7E1] text-sm focus:outline-none focus:ring-2 focus:ring-[#0A6838]/25 focus:border-[#0A6838]"
               />
             </div>
 
@@ -490,16 +460,16 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
 
             <button
               type="submit"
-              disabled={!clientConfigured || loggingIn}
+              disabled={loggingIn}
               className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-[#0A6838] hover:bg-[#07502B] disabled:opacity-50 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 transition-colors"
             >
               {loggingIn ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Signing in...</span>
+                  <span>Verifying...</span>
                 </>
               ) : (
-                <span>Sign In to Admin Dashboard</span>
+                <span>Unlock Admin Dashboard</span>
               )}
             </button>
           </form>
@@ -864,16 +834,16 @@ export function AdminDashboard({ onNavigate }: AdminDashboardProps) {
             <div className="lg:col-span-7 p-6 rounded-2xl border border-[#DDE7E1] bg-white space-y-5">
               <div className="space-y-1.5">
                 <p className="text-xs font-semibold text-[#0A6838]">
-                  PostgreSQL Transactional Draw
+                  Atomic Server-Side Draw
                 </p>
                 <h2 className="font-display text-xl font-bold text-[#0E1A14]">
                   Select Exactly 1,000 Eligible Pending Applicants
                 </h2>
                 <p className="text-sm text-[#4A5D52] leading-relaxed">
-                  Executes <code className="font-mono text-xs">select_random_applicants()</code>{' '}
-                  inside an advisory-locked database transaction. Every candidate is verified for
-                  pending status, valid Nigerian phone/WhatsApp normalization, complete institution
-                  and course fields, and a valid statement of need prior to uniform random sampling.
+                  Executes a cryptographically unbiased Fisher–Yates draw inside the server store.
+                  Every candidate is verified for pending status, valid Nigerian phone/WhatsApp
+                  numbers, complete institution and course fields, and a valid statement of need
+                  prior to uniform random sampling.
                 </p>
               </div>
 

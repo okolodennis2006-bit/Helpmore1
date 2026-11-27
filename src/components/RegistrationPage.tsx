@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -11,11 +11,9 @@ import {
   NIGERIAN_INSTITUTIONS_SAMPLE,
   NIGERIAN_STATES,
   SUPPORT_CHOICES,
-  generateBrowserApplicationRef,
   normalizeNigerianPhone,
   type SupportChoice,
 } from '../lib/nigerianData';
-import { getSupabaseBrowserClient, isSupabaseClientConfigured } from '../lib/supabaseClient';
 import type { AppRoute, ConfirmedApplicantReceipt } from '../types/app';
 
 interface RegistrationPageProps {
@@ -58,67 +56,9 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [dbReady, setDbReady] = useState<boolean | null>(null);
-  const [schemaIssue, setSchemaIssue] = useState<string | null>(null);
 
   // Per-attempt UUID idempotency key to prevent duplicate insertions on retries
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => crypto.randomUUID());
-
-  useEffect(() => {
-    let active = true;
-    const browserReady = isSupabaseClientConfigured();
-
-    fetch('/api/health', { cache: 'no-store' })
-      .then(async (healthRes) => {
-        const healthType = healthRes.headers.get('content-type') || '';
-        if (!healthRes.ok || !healthType.includes('application/json')) {
-          if (active && browserReady) {
-            setDbReady(true);
-          }
-          return;
-        }
-        const health = (await healthRes.json()) as {
-          supabaseConfigured?: boolean;
-          schemaReady?: boolean;
-          schemaIssue?: string | null;
-        };
-        if (!active) return;
-
-        if (health.supabaseConfigured) {
-          setDbReady(true);
-          setSchemaIssue(health.schemaIssue ?? null);
-          return;
-        }
-
-        if (browserReady) {
-          setDbReady(true);
-          const client = getSupabaseBrowserClient();
-          if (client) {
-            const { error } = await client.from('applicants').select('id').limit(1);
-            if (!active) return;
-            if (error && (error.code === '42P01' || error.code === 'PGRST205')) {
-              setSchemaIssue(
-                'Database table "public.applicants" was not found. Run the SQL migration script in the Supabase SQL Editor.'
-              );
-            } else {
-              setSchemaIssue(null);
-            }
-          }
-          return;
-        }
-
-        setDbReady(false);
-        setSchemaIssue(health.schemaIssue ?? null);
-      })
-      .catch(() => {
-        if (active && browserReady) {
-          setDbReady(true);
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   const reasonLength = useMemo(() => form.reason.trim().length, [form.reason]);
 
@@ -171,86 +111,6 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
     return errors;
   };
 
-  const submitDirectViaPublicRls = async (): Promise<boolean> => {
-    const client = getSupabaseBrowserClient();
-    if (!client) return false;
-
-    const phoneNormalized = normalizeNigerianPhone(form.phone.trim());
-    const whatsappNormalized = normalizeNigerianPhone(form.whatsapp.trim());
-    if (!phoneNormalized || !whatsappNormalized || !form.choice) {
-      setSubmitError('Please review your phone numbers and support choice.');
-      return true;
-    }
-
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const applicationRef = generateBrowserApplicationRef();
-      const createdAt = new Date().toISOString();
-      const { error } = await client.from('applicants').insert({
-        application_ref: applicationRef,
-        full_name: form.fullName.trim(),
-        school: form.school.trim(),
-        matric_no: form.matricNo.trim().length > 0 ? form.matricNo.trim() : null,
-        course: form.course.trim(),
-        level: form.level,
-        phone: form.phone.trim(),
-        whatsapp: form.whatsapp.trim(),
-        phone_normalized: phoneNormalized,
-        whatsapp_normalized: whatsappNormalized,
-        state: form.state,
-        choice: form.choice,
-        reason: form.reason.trim(),
-        status: 'pending',
-        idempotency_key: idempotencyKey,
-      });
-
-      if (!error) {
-        onSuccess({
-          application_ref: applicationRef,
-          full_name: form.fullName.trim(),
-          school: form.school.trim(),
-          choice: form.choice,
-          status: 'pending',
-          created_at: createdAt,
-        });
-        return true;
-      }
-
-      if (error.code === '23505') {
-        const msg = `${error.message} ${error.details ?? ''}`;
-        if (msg.includes('application_ref')) continue;
-        if (msg.includes('idempotency_key')) {
-          onSuccess({
-            application_ref: applicationRef,
-            full_name: form.fullName.trim(),
-            school: form.school.trim(),
-            choice: form.choice,
-            status: 'pending',
-            created_at: createdAt,
-          });
-          return true;
-        }
-        setIdempotencyKey(crypto.randomUUID());
-        setSubmitError(
-          'An application using this phone number or WhatsApp number is already registered. Only one submission per student is permitted.'
-        );
-        return true;
-      }
-
-      if (error.code === '42P01' || error.code === 'PGRST205') {
-        setSubmitError(
-          'Database table "public.applicants" was not found. Please run the SQL migration script in Supabase SQL Editor.'
-        );
-        return true;
-      }
-
-      setSubmitError(error.message || 'Database rejected the registration. Please check your entries.');
-      return true;
-    }
-
-    setSubmitError('Could not allocate a unique application reference. Please try again.');
-    return true;
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
@@ -287,9 +147,8 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
 
       const contentType = response.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
-        if (await submitDirectViaPublicRls()) return;
         setSubmitError(
-          'Registration API returned an unexpected response. Ensure Netlify Functions and Supabase environment variables are deployed.'
+          'Registration service returned an unexpected response. Please try again shortly.'
         );
         return;
       }
@@ -302,26 +161,19 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
         applicant?: ConfirmedApplicantReceipt;
       };
 
-      if (payload.code === 'SUPABASE_NOT_CONFIGURED') {
-        if (await submitDirectViaPublicRls()) return;
-      }
-
       if (!response.ok || !payload.confirmed || !payload.applicant) {
         if (payload.fieldErrors) {
           setFieldErrors(payload.fieldErrors);
         }
         if (payload.code === 'DUPLICATE_APPLICANT') {
-          // Rotate idempotency key only if user changes contact info
           setIdempotencyKey(crypto.randomUUID());
         }
         setSubmitError(payload.error || 'Submission could not be completed. Please try again.');
         return;
       }
 
-      // Confirmed database insertion succeeded
       onSuccess(payload.applicant);
     } catch {
-      if (await submitDirectViaPublicRls()) return;
       setSubmitError(
         'Network error while contacting the registration server. Your previous key is preserved so you can safely retry without creating duplicates.'
       );
@@ -349,27 +201,6 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
       </div>
 
       <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-12">
-        {(dbReady === false || schemaIssue) && (
-          <div
-            role="status"
-            className="mb-6 p-4 rounded-xl border border-[#F59E0B]/40 bg-[#FEF3C7] text-[#92400E] text-sm flex items-start gap-3"
-          >
-            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
-            <div className="space-y-1">
-              <p className="font-semibold">
-                {dbReady === false
-                  ? 'Supabase Credentials Pending Configuration'
-                  : 'Supabase Database Setup Needs Attention'}
-              </p>
-              <p>
-                {dbReady === false
-                  ? 'Database persistence is not connected yet. Form validation is active, and submissions require SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY before saving real registrations.'
-                  : schemaIssue}
-              </p>
-            </div>
-          </div>
-        )}
-
         <form onSubmit={handleSubmit} noValidate className="space-y-6">
           {/* Honeypot field hidden from human users */}
           <div className="hidden" aria-hidden="true">
