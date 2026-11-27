@@ -1,35 +1,30 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { connectLambda, getStore } from '@netlify/blobs';
+import { getStore } from '@netlify/blobs';
 import {
   createEmptyStore,
   normalizeStoreSnapshot,
   type StoreSnapshot,
 } from '../../server/storeCore.ts';
 
-export interface NetlifyEvent {
-  httpMethod: string;
-  path: string;
-  headers: Record<string, string | undefined>;
-  queryStringParameters?: Record<string, string | undefined> | null;
-  body: string | null;
-  isBase64Encoded?: boolean;
-  blobs?: string;
-}
-
-export interface NetlifyResponse {
-  statusCode: number;
-  headers?: Record<string, string>;
-  body: string;
-}
-
 export function cleanEnv(raw: string | undefined): string {
   return (raw || '').trim().replace(/^['"]|['"]$/g, '').trim();
 }
 
+function getRuntimeEnv(name: string): string | undefined {
+  const netlifyEnv = (
+    globalThis as { Netlify?: { env?: { get?: (key: string) => string | undefined } } }
+  ).Netlify?.env;
+  if (netlifyEnv && typeof netlifyEnv.get === 'function') {
+    const val = netlifyEnv.get(name);
+    if (typeof val === 'string' && val.length > 0) return val;
+  }
+  return process.env[name];
+}
+
 export function getAdminPasscode(): string {
-  return cleanEnv(process.env.ADMIN_PASSCODE);
+  return cleanEnv(getRuntimeEnv('ADMIN_PASSCODE'));
 }
 
 export function isAdminAuthRequired(): boolean {
@@ -48,36 +43,22 @@ export function jsonResponse(
   statusCode: number,
   body: unknown,
   extraHeaders: Record<string, string> = {}
-): NetlifyResponse {
-  return {
-    statusCode,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status: statusCode,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
       ...extraHeaders,
     },
-    body: JSON.stringify(body),
-  };
+  });
 }
 
-export function getHeader(
-  headers: Record<string, string | undefined>,
-  name: string
-): string | undefined {
-  const lower = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === lower) return v;
-  }
-  return undefined;
-}
-
-export function parseJsonBody(event: NetlifyEvent): Record<string, unknown> | null {
-  if (!event.body) return null;
+export async function parseJsonBody(req: Request): Promise<Record<string, unknown> | null> {
   try {
-    const raw = event.isBase64Encoded
-      ? Buffer.from(event.body, 'base64').toString('utf8')
-      : event.body;
+    const raw = await req.text();
+    if (!raw) return null;
     const parsed = JSON.parse(raw) as unknown;
     return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
   } catch {
@@ -89,13 +70,60 @@ const LOCAL_FALLBACK_FILE = '/tmp/helpmore-store.json';
 const BLOB_STORE_NAME = 'helpmore-global';
 const BLOB_STATE_KEY = 'state-v1';
 
-function hasNetlifyBlobsContext(event?: NetlifyEvent): boolean {
-  if (event?.blobs) return true;
-  if (cleanEnv(process.env.NETLIFY_BLOBS_CONTEXT).length > 0) return true;
-  if (typeof (globalThis as { netlifyBlobsContext?: unknown }).netlifyBlobsContext !== 'undefined') {
-    return true;
+interface DecodedBlobsContext {
+  siteID?: string;
+  token?: string;
+  edgeURL?: string;
+  uncachedEdgeURL?: string;
+  apiURL?: string;
+}
+
+function decodeBlobsContext(): DecodedBlobsContext | null {
+  const globalCtx = (globalThis as { netlifyBlobsContext?: unknown }).netlifyBlobsContext;
+  const raw =
+    typeof globalCtx === 'string' && globalCtx.length > 0
+      ? globalCtx
+      : getRuntimeEnv('NETLIFY_BLOBS_CONTEXT');
+
+  if (!raw || typeof raw !== 'string') {
+    if (globalCtx && typeof globalCtx === 'object') {
+      return globalCtx as DecodedBlobsContext;
+    }
+    return null;
   }
-  return false;
+
+  try {
+    const json = Buffer.from(raw, 'base64').toString('utf8');
+    const parsed = JSON.parse(json) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as DecodedBlobsContext) : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasNetlifyBlobsContext(): boolean {
+  const ctx = decodeBlobsContext();
+  if (ctx) return true;
+  return Boolean(getRuntimeEnv('NETLIFY_BLOBS_CONTEXT'));
+}
+
+function supportsStrongConsistency(): boolean {
+  const ctx = decodeBlobsContext();
+  if (!ctx) return false;
+  // Netlify Blobs only throws BlobsConsistencyError when edgeURL is set without uncachedEdgeURL.
+  if (ctx.edgeURL && !ctx.uncachedEdgeURL) {
+    return false;
+  }
+  return true;
+}
+
+function isConsistencyEnvError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === 'BlobsConsistencyError' ||
+    err.message.includes('uncachedEdgeURL') ||
+    err.message.includes('strong consistency')
+  );
 }
 
 function readLocalFallback(): StoreSnapshot {
@@ -115,46 +143,59 @@ function writeLocalFallback(snapshot: StoreSnapshot): void {
   fs.renameSync(tmpFile, LOCAL_FALLBACK_FILE);
 }
 
-export async function readStore(event?: NetlifyEvent): Promise<StoreSnapshot> {
-  if (event?.blobs) {
-    connectLambda(event as unknown as Parameters<typeof connectLambda>[0]);
+async function getBlobWithOptionalStrongConsistency() {
+  const useStrong = supportsStrongConsistency();
+  const store = getStore({
+    name: BLOB_STORE_NAME,
+    consistency: useStrong ? 'strong' : 'eventual',
+  });
+
+  try {
+    return await store.getWithMetadata(BLOB_STATE_KEY, {
+      type: 'json',
+      consistency: useStrong ? 'strong' : 'eventual',
+    });
+  } catch (err) {
+    if (useStrong && isConsistencyEnvError(err)) {
+      const fallbackStore = getStore({ name: BLOB_STORE_NAME, consistency: 'eventual' });
+      return await fallbackStore.getWithMetadata(BLOB_STATE_KEY, {
+        type: 'json',
+        consistency: 'eventual',
+      });
+    }
+    throw err;
   }
-  if (!hasNetlifyBlobsContext(event)) {
+}
+
+export async function readStore(): Promise<StoreSnapshot> {
+  if (!hasNetlifyBlobsContext()) {
     return readLocalFallback();
   }
-  const store = getStore({ name: BLOB_STORE_NAME, consistency: 'strong' });
-  const raw = (await store.get(BLOB_STATE_KEY, { type: 'json' })) as unknown;
-  return normalizeStoreSnapshot(raw);
+  const existing = await getBlobWithOptionalStrongConsistency();
+  return normalizeStoreSnapshot(existing?.data);
 }
 
 export async function mutateStore<T>(
-  event: NetlifyEvent,
   mutator: (snapshot: StoreSnapshot) => T | Promise<T>
 ): Promise<T> {
-  if (event.blobs) {
-    connectLambda(event as unknown as Parameters<typeof connectLambda>[0]);
-  }
-  if (!hasNetlifyBlobsContext(event)) {
+  if (!hasNetlifyBlobsContext()) {
     const snapshot = readLocalFallback();
     const result = await mutator(snapshot);
     writeLocalFallback(snapshot);
     return result;
   }
 
-  const store = getStore({ name: BLOB_STORE_NAME, consistency: 'strong' });
+  const writeStore = getStore({ name: BLOB_STORE_NAME });
 
   for (let attempt = 0; attempt < 10; attempt++) {
-    const existing = await store.getWithMetadata(BLOB_STATE_KEY, {
-      type: 'json',
-      consistency: 'strong',
-    });
+    const existing = await getBlobWithOptionalStrongConsistency();
 
     const snapshot = normalizeStoreSnapshot(existing?.data);
     const result = await mutator(snapshot);
 
     const writeRes = existing?.etag
-      ? await store.setJSON(BLOB_STATE_KEY, snapshot, { onlyIfMatch: existing.etag })
-      : await store.setJSON(BLOB_STATE_KEY, snapshot, { onlyIfNew: true });
+      ? await writeStore.setJSON(BLOB_STATE_KEY, snapshot, { onlyIfMatch: existing.etag })
+      : await writeStore.setJSON(BLOB_STATE_KEY, snapshot, { onlyIfNew: true });
 
     if (writeRes.modified) {
       return result;

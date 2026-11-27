@@ -8,15 +8,12 @@ import {
 } from '../../server/storeCore.ts';
 import { isValidUuid } from '../../src/lib/nigerianData.ts';
 import {
-  getHeader,
   isAdminAuthRequired,
   jsonResponse,
   mutateStore,
   parseJsonBody,
   readStore,
   verifyAdminPasscode,
-  type NetlifyEvent,
-  type NetlifyResponse,
 } from './_shared.ts';
 
 const ADMIN_ACTOR = {
@@ -25,11 +22,11 @@ const ADMIN_ACTOR = {
   role: 'super_admin',
 };
 
-export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
-  const origin = getHeader(event.headers, 'origin');
+export default async function handler(req: Request): Promise<Response> {
+  const origin = req.headers.get('origin');
   const corsHeaders: Record<string, string> = {};
   if (origin) {
-    const host = getHeader(event.headers, 'x-forwarded-host') || getHeader(event.headers, 'host');
+    const host = req.headers.get('x-forwarded-host') || req.headers.get('host');
     const originHost = (() => {
       try {
         return new URL(origin).host;
@@ -47,26 +44,26 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
     }
   }
 
-  if (event.httpMethod === 'OPTIONS') {
-    return { statusCode: 204, headers: corsHeaders, body: '' };
+  if (req.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: corsHeaders });
   }
 
   if (isAdminAuthRequired()) {
-    const authHeader = getHeader(event.headers, 'authorization') || '';
+    const authHeader = req.headers.get('authorization') || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (!token || !verifyAdminPasscode(token)) {
       return jsonResponse(401, { error: 'Invalid or missing admin passcode.' }, corsHeaders);
     }
   }
 
+  const url = new URL(req.url);
   const subPath =
-    event.path
+    url.pathname
       .replace(/^\/\.netlify\/functions\/admin/, '')
       .replace(/^\/api\/admin/, '') || '/';
-  const qs = event.queryStringParameters || {};
 
   // GET /api/admin/me
-  if (event.httpMethod === 'GET' && subPath === '/me') {
+  if (req.method === 'GET' && subPath === '/me') {
     return jsonResponse(
       200,
       { admin: ADMIN_ACTOR, adminAuthRequired: isAdminAuthRequired() },
@@ -75,8 +72,8 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
   }
 
   // GET /api/admin/stats
-  if (event.httpMethod === 'GET' && subPath === '/stats') {
-    const snapshot = await readStore(event);
+  if (req.method === 'GET' && subPath === '/stats') {
+    const snapshot = await readStore();
     return jsonResponse(
       200,
       {
@@ -88,18 +85,18 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
   }
 
   // GET /api/admin/applicants
-  if (event.httpMethod === 'GET' && subPath === '/applicants') {
-    const page = Math.max(1, Number.parseInt(String(qs.page ?? '1'), 10) || 1);
+  if (req.method === 'GET' && subPath === '/applicants') {
+    const page = Math.max(1, Number.parseInt(url.searchParams.get('page') ?? '1', 10) || 1);
     const pageSize = Math.min(
       100,
-      Math.max(10, Number.parseInt(String(qs.pageSize ?? '25'), 10) || 25)
+      Math.max(10, Number.parseInt(url.searchParams.get('pageSize') ?? '25', 10) || 25)
     );
-    const status = String(qs.status ?? 'all').trim();
-    const choice = String(qs.choice ?? 'all').trim();
-    const state = String(qs.state ?? 'all').trim();
-    const search = String(qs.search ?? '');
+    const status = (url.searchParams.get('status') ?? 'all').trim();
+    const choice = (url.searchParams.get('choice') ?? 'all').trim();
+    const state = (url.searchParams.get('state') ?? 'all').trim();
+    const search = url.searchParams.get('search') ?? '';
 
-    const snapshot = await readStore(event);
+    const snapshot = await readStore();
     return jsonResponse(
       200,
       queryApplicants(snapshot, { page, pageSize, status, choice, state, search }),
@@ -109,12 +106,12 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
 
   // GET /api/admin/applicants/:id
   const detailMatch = /^\/applicants\/([^/]+)$/.exec(subPath);
-  if (event.httpMethod === 'GET' && detailMatch) {
+  if (req.method === 'GET' && detailMatch) {
     const id = detailMatch[1];
     if (!isValidUuid(id)) {
       return jsonResponse(400, { error: 'Invalid applicant UUID.' }, corsHeaders);
     }
-    const snapshot = await readStore(event);
+    const snapshot = await readStore();
     const applicant = getApplicantById(snapshot, id);
     if (!applicant) {
       return jsonResponse(404, { error: 'Applicant record not found.' }, corsHeaders);
@@ -124,13 +121,13 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
 
   // PATCH /api/admin/applicants/:id/status
   const statusMatch = /^\/applicants\/([^/]+)\/status$/.exec(subPath);
-  if (event.httpMethod === 'PATCH' && statusMatch) {
+  if (req.method === 'PATCH' && statusMatch) {
     const id = statusMatch[1];
     if (!isValidUuid(id)) {
       return jsonResponse(400, { error: 'Invalid applicant UUID.' }, corsHeaders);
     }
-    const body = parseJsonBody(event) as { status?: string; reason?: string } | null;
-    const outcome = await mutateStore(event, (snapshot) =>
+    const body = (await parseJsonBody(req)) as { status?: string; reason?: string } | null;
+    const outcome = await mutateStore((snapshot) =>
       updateApplicantStatusInStore(snapshot, {
         id,
         nextStatus: body?.status,
@@ -146,8 +143,8 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
   }
 
   // POST /api/admin/run-selection
-  if (event.httpMethod === 'POST' && subPath === '/run-selection') {
-    const body = parseJsonBody(event) as {
+  if (req.method === 'POST' && subPath === '/run-selection') {
+    const body = (await parseJsonBody(req)) as {
       confirmPhrase?: string;
       cycleCode?: string;
       batchName?: string;
@@ -172,7 +169,7 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
         : 'Primary Cohort Selection (1,000 Recipients)';
     const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 500) : null;
 
-    const outcome = await mutateStore(event, (snapshot) =>
+    const outcome = await mutateStore((snapshot) =>
       runRandomSelectionInStore(snapshot, {
         cycleCode,
         batchName,
@@ -188,8 +185,8 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
   }
 
   // GET /api/admin/audit-history
-  if (event.httpMethod === 'GET' && subPath === '/audit-history') {
-    const snapshot = await readStore(event);
+  if (req.method === 'GET' && subPath === '/audit-history') {
+    const snapshot = await readStore();
     return jsonResponse(
       200,
       {
@@ -201,12 +198,12 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
   }
 
   // GET /api/admin/export
-  if (event.httpMethod === 'GET' && subPath === '/export') {
-    const status = String(qs.status ?? 'all').trim();
-    const choice = String(qs.choice ?? 'all').trim();
-    const state = String(qs.state ?? 'all').trim();
+  if (req.method === 'GET' && subPath === '/export') {
+    const status = (url.searchParams.get('status') ?? 'all').trim();
+    const choice = (url.searchParams.get('choice') ?? 'all').trim();
+    const state = (url.searchParams.get('state') ?? 'all').trim();
 
-    const csv = await mutateStore(event, (snapshot) =>
+    const csv = await mutateStore((snapshot) =>
       buildCsvExport(snapshot, {
         status,
         choice,
@@ -216,8 +213,8 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
       })
     );
 
-    return {
-      statusCode: 200,
+    return new Response(csv, {
+      status: 200,
       headers: {
         ...corsHeaders,
         'Content-Type': 'text/csv; charset=utf-8',
@@ -225,8 +222,7 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
           .toISOString()
           .slice(0, 10)}.csv"`,
       },
-      body: csv,
-    };
+    });
   }
 
   return jsonResponse(404, { error: 'Admin endpoint not found.' }, corsHeaders);

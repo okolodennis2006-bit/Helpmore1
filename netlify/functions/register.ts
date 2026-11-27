@@ -2,20 +2,14 @@ import {
   insertApplicantIntoStore,
   validateRegistrationPayload,
 } from '../../server/storeCore.ts';
-import {
-  jsonResponse,
-  mutateStore,
-  parseJsonBody,
-  type NetlifyEvent,
-  type NetlifyResponse,
-} from './_shared.ts';
+import { jsonResponse, mutateStore, parseJsonBody } from './_shared.ts';
 
-export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
-  if (event.httpMethod !== 'POST') {
+export default async function handler(req: Request): Promise<Response> {
+  if (req.method !== 'POST') {
     return jsonResponse(405, { error: 'Method not allowed.' });
   }
 
-  const body = parseJsonBody(event);
+  const body = await parseJsonBody(req);
   if (!body) {
     return jsonResponse(400, { error: 'Invalid request body.' });
   }
@@ -29,7 +23,7 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
   }
 
   try {
-    const outcome = await mutateStore(event, (snapshot) =>
+    const outcome = await mutateStore((snapshot) =>
       insertApplicantIntoStore(snapshot, validation.input)
     );
 

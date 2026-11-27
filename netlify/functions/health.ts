@@ -1,12 +1,7 @@
-import {
-  isAdminAuthRequired,
-  jsonResponse,
-  type NetlifyEvent,
-  type NetlifyResponse,
-} from './_shared.ts';
+import { isAdminAuthRequired, jsonResponse } from './_shared.ts';
 
-export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
-  if (event.httpMethod !== 'GET') {
+export default async function handler(req: Request): Promise<Response> {
+  if (req.method !== 'GET') {
     return jsonResponse(405, { error: 'Method not allowed.' });
   }
 
