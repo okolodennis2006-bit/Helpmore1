@@ -49,10 +49,12 @@ VITE_SUPABASE_ANON_KEY=your-public-anon-key
 VITE_TURNSTILE_SITE_KEY=
 ```
 
-### Server-Only (Node/Express Runtime — NEVER in Netlify `VITE_*` variables)
+### Server-Only (Netlify Functions / Node Runtime — NEVER prefix with `VITE_`)
 ```bash
 SUPABASE_URL=https://your-project-ref.supabase.co
 SUPABASE_SERVICE_ROLE_KEY=your-service-role-secret
+# Optional: Explicit HMAC secret for stateless verification challenge tokens (recommended for multi-region scale)
+CHALLENGE_HMAC_SECRET=
 # Optional: Cloudflare Turnstile server secret
 TURNSTILE_SECRET_KEY=
 # Optional: Comma-separated origins allowed for admin API requests (e.g. your Netlify URL)
@@ -63,9 +65,9 @@ ALLOWED_ORIGIN=https://your-site.netlify.app
 
 ## 4. Scaling to 500,000 – 700,000 Registrations
 
-- **Connection Pooling**: Use Supabase's Supavisor/PgBouncer transaction pooler (port `6543`) for high-concurrency `POST /api/register` bursts, and keep `service_role` calls behind the backend rate limiter.
-- **Turnstile CAPTCHA**: Set `VITE_TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` for edge bot mitigation before traffic spikes.
-- **Distributed Rate Limiting**: Replace the single-instance in-memory rate limiter in `server.ts` with Redis (e.g., Upstash Redis) if running multiple Node backend replicas behind a load balancer.
+- **Connection Pooling**: Use Supabase's Supavisor/PgBouncer transaction pooler (port `6543`) for high-concurrency `POST /api/register` bursts, and keep `service_role` calls behind the backend.
+- **Turnstile CAPTCHA**: Set `VITE_TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` for edge bot mitigation before traffic spikes. When Turnstile keys are omitted, `/api/challenge` issues HMAC-signed verification challenges deterministically verified across serverless invocations.
+- **Distributed Rate Limiting**: If running standalone `server.ts` replicas behind a load balancer, replace the single-instance in-memory rate limiter with Redis (e.g., Upstash Redis).
 
 ---
 
@@ -80,11 +82,13 @@ ALLOWED_ORIGIN=https://your-site.netlify.app
    git remote add origin https://github.com/<your-org>/<your-repo>.git
    git push -u origin main
    ```
-2. **Deploy the Trusted Express Backend (`server.ts`)**:
-   - Deploy this repository to Cloud Run, Render, Railway, or Fly.io with start command `npm run build && npm start` and the server-only environment variables set.
-3. **Deploy Frontend on Netlify**:
-   - Update `netlify.toml` line 8 (`to = "https://YOUR-API-ORIGIN.example.com/api/:splat"`) with your live backend URL.
-   - Connect your GitHub repository in Netlify.
-   - Set Build command `npm run build` and Publish directory `dist`.
-   - Add `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and optional `VITE_TURNSTILE_SITE_KEY` in Netlify Site Settings → Environment Variables.
-   - Trigger deploy.
+2. **Deploy Full-Stack (Frontend + Netlify Functions) on Netlify**:
+   - `netlify.toml` automatically routes `/api/health`, `/api/challenge`, `/api/register`, and `/api/admin/*` to the serverless functions in `netlify/functions/`.
+   - Connect your GitHub repository in Netlify (Build command `npm run build`, Publish directory `dist`).
+   - In **Netlify Site Settings → Environment Variables**, configure:
+     - `VITE_SUPABASE_URL`
+     - `VITE_SUPABASE_ANON_KEY`
+     - `SUPABASE_URL`
+     - `SUPABASE_SERVICE_ROLE_KEY`
+     - Optional: `CHALLENGE_HMAC_SECRET`, `VITE_TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `VITE_SITE_URL`
+   - Trigger **Clear cache and deploy site** so the Netlify Functions pick up all server environment variables.

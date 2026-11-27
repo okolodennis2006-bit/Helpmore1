@@ -24,29 +24,13 @@ const STATES = ['Lagos', 'FCT Abuja', 'Oyo', 'Rivers', 'Kano', 'Enugu', 'Kaduna'
 const LEVELS = ['100 Level', '200 Level', '300 Level', '400 Level'];
 const CHOICES = ['Laptop', '₦175,000 Grant'];
 
-function parseMathQuestion(question) {
-  const match = /(\d+)\s*\+\s*(\d+)/.exec(question || '');
-  if (!match) return null;
-  return String(Number(match[1]) + Number(match[2]));
-}
-
 async function runSingleIteration(index) {
   const started = performance.now();
 
   if (!liveSubmit) {
-    const res = await fetch(`${baseUrl}/api/challenge`);
+    const res = await fetch(`${baseUrl}/api/health`);
     const elapsed = performance.now() - started;
     return { status: res.status, elapsed };
-  }
-
-  const chalRes = await fetch(`${baseUrl}/api/challenge`);
-  if (!chalRes.ok) {
-    return { status: chalRes.status, elapsed: performance.now() - started };
-  }
-  const chal = await chalRes.json();
-  const answer = parseMathQuestion(chal.question);
-  if (!answer) {
-    return { status: 0, elapsed: performance.now() - started };
   }
 
   const suffix = String(10000000 + index).slice(-8);
@@ -67,8 +51,6 @@ async function runSingleIteration(index) {
       choice: CHOICES[index % CHOICES.length],
       reason: 'Automated staging load test verification for HELPMORE GLOBAL concurrency.',
       idempotencyKey: crypto.randomUUID(),
-      challengeToken: chal.token,
-      challengeAnswer: answer,
       website: '',
     }),
   });

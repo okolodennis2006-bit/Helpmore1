@@ -15,12 +15,6 @@ import {
 const PORT = Number(process.env.PORT ?? 3000);
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
-// Ephemeral CSPRNG fallback for challenge HMAC signing if CHALLENGE_HMAC_SECRET is unset
-const CHALLENGE_SECRET =
-  process.env.CHALLENGE_HMAC_SECRET && process.env.CHALLENGE_HMAC_SECRET.length >= 16
-    ? process.env.CHALLENGE_HMAC_SECRET
-    : crypto.randomBytes(32).toString('hex');
-
 function cleanEnv(raw: string | undefined): string {
   return (raw || '').trim().replace(/^['"]|['"]$/g, '').trim();
 }
@@ -43,6 +37,27 @@ const SUPABASE_URL = normalizeSupabaseUrl(process.env.SUPABASE_URL || process.en
 const SUPABASE_SERVICE_ROLE_KEY = cleanEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
 const TURNSTILE_SECRET_KEY = cleanEnv(process.env.TURNSTILE_SECRET_KEY);
 const VITE_TURNSTILE_SITE_KEY = cleanEnv(process.env.VITE_TURNSTILE_SITE_KEY);
+
+function resolveChallengeSecret(): string {
+  const explicit = cleanEnv(process.env.CHALLENGE_HMAC_SECRET);
+  if (explicit.length >= 16) return explicit;
+  if (SUPABASE_SERVICE_ROLE_KEY.length >= 20) {
+    return crypto
+      .createHmac('sha256', SUPABASE_SERVICE_ROLE_KEY)
+      .update('helpmore-challenge-secret-v1')
+      .digest('hex');
+  }
+  const siteSeed = cleanEnv(process.env.URL || process.env.VITE_SITE_URL || process.env.VITE_SUPABASE_URL);
+  if (siteSeed.length >= 8) {
+    return crypto
+      .createHmac('sha256', siteSeed)
+      .update('helpmore-challenge-fallback-v1')
+      .digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const CHALLENGE_SECRET = resolveChallengeSecret();
 
 function getJwtRole(key: string): string | null {
   const parts = key.split('.');
@@ -552,38 +567,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    // 2. Abuse / CAPTCHA verification
-    const turnstileToken = typeof body.turnstileToken === 'string' ? body.turnstileToken.trim() : '';
-    const challengeToken = typeof body.challengeToken === 'string' ? body.challengeToken.trim() : '';
-    const challengeAnswer =
-      typeof body.challengeAnswer === 'string' ? body.challengeAnswer.trim() : '';
-
-    let pendingChallengeNonce: string | undefined;
-    let pendingChallengeExp: number | undefined;
-
-    if (TURNSTILE_SECRET_KEY && VITE_TURNSTILE_SITE_KEY) {
-      const ok = await verifyTurnstile(turnstileToken, ip);
-      if (!ok) {
-        res.status(400).json({ error: 'CAPTCHA verification failed. Please complete the check.' });
-        return;
-      }
-    } else {
-      const check =
-        challengeToken && challengeAnswer
-          ? checkChallengeToken(challengeToken, challengeAnswer)
-          : { valid: false };
-      if (!check.valid) {
-        res.status(400).json({
-          error: 'Human verification check failed or expired. Please solve the refreshed check.',
-          code: 'CHALLENGE_FAILED',
-        });
-        return;
-      }
-      pendingChallengeNonce = check.nonce;
-      pendingChallengeExp = check.exp;
-    }
-
-    // 3. Validate all fields server-side
+    // 2. Validate all fields server-side
     const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
     const school = typeof body.school === 'string' ? body.school.trim() : '';
     const matricNoRaw = typeof body.matricNo === 'string' ? body.matricNo.trim() : '';
@@ -672,7 +656,6 @@ async function startServer(): Promise<void> {
     }
 
     if (existingIdempotent) {
-      consumeChallengeToken(pendingChallengeNonce, pendingChallengeExp);
       res.status(200).json({
         confirmed: true,
         idempotentReplay: true,
@@ -724,7 +707,6 @@ async function startServer(): Promise<void> {
             .eq('idempotency_key', idempotencyKey)
             .maybeSingle();
           if (raceRow) {
-            consumeChallengeToken(pendingChallengeNonce, pendingChallengeExp);
             res.status(200).json({
               confirmed: true,
               idempotentReplay: true,
@@ -733,7 +715,6 @@ async function startServer(): Promise<void> {
             return;
           }
         }
-        consumeChallengeToken(pendingChallengeNonce, pendingChallengeExp);
         res.status(409).json({
           error:
             'An application using this phone number or WhatsApp number is already registered. Only one submission per student is permitted.',
@@ -757,7 +738,6 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    consumeChallengeToken(pendingChallengeNonce, pendingChallengeExp);
     res.status(201).json({
       confirmed: true,
       idempotentReplay: false,

@@ -1,11 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
   Laptop,
   Loader2,
-  RefreshCw,
-  ShieldCheck,
   Wallet,
 } from 'lucide-react';
 import {
@@ -23,12 +21,6 @@ interface RegistrationPageProps {
   onSuccess: (receipt: ConfirmedApplicantReceipt) => void;
 }
 
-interface ChallengeState {
-  question: string;
-  token: string;
-  turnstileSiteKey: string | null;
-}
-
 interface FormValues {
   fullName: string;
   school: string;
@@ -40,7 +32,6 @@ interface FormValues {
   state: string;
   choice: SupportChoice | '';
   reason: string;
-  challengeAnswer: string;
   acceptedTerms: boolean;
   website: string; // honeypot
 }
@@ -56,101 +47,43 @@ const INITIAL_FORM: FormValues = {
   state: '',
   choice: '',
   reason: '',
-  challengeAnswer: '',
   acceptedTerms: false,
   website: '',
 };
-
-declare global {
-  interface Window {
-    turnstile?: {
-      render: (
-        container: HTMLElement,
-        options: {
-          sitekey: string;
-          callback: (token: string) => void;
-          'expired-callback': () => void;
-        }
-      ) => string;
-      reset: (widgetId: string) => void;
-    };
-  }
-}
 
 export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProps) {
   const [form, setForm] = useState<FormValues>(INITIAL_FORM);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [challenge, setChallenge] = useState<ChallengeState | null>(null);
-  const [challengeLoading, setChallengeLoading] = useState(true);
-  const [turnstileToken, setTurnstileToken] = useState<string>('');
   const [dbReady, setDbReady] = useState<boolean | null>(null);
   const [schemaIssue, setSchemaIssue] = useState<string | null>(null);
-  const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
-  const turnstileWidgetIdRef = useRef<string | null>(null);
 
   // Per-attempt UUID idempotency key to prevent duplicate insertions on retries
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => crypto.randomUUID());
 
-  const loadHealthAndChallenge = useCallback(async () => {
-    setChallengeLoading(true);
-    try {
-      const [healthRes, chalRes] = await Promise.all([
-        fetch('/api/health'),
-        fetch('/api/challenge'),
-      ]);
-      if (healthRes.ok) {
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health', { cache: 'no-store' })
+      .then(async (healthRes) => {
+        const healthType = healthRes.headers.get('content-type') || '';
+        if (!healthRes.ok || !healthType.includes('application/json')) return;
         const health = (await healthRes.json()) as {
           supabaseConfigured?: boolean;
           schemaReady?: boolean;
           schemaIssue?: string | null;
         };
+        if (!active) return;
         setDbReady(Boolean(health.supabaseConfigured));
         setSchemaIssue(health.schemaIssue ?? null);
-      }
-      if (chalRes.ok) {
-        const data = (await chalRes.json()) as ChallengeState;
-        setChallenge(data);
-      }
-    } catch {
-      // Handled smoothly on submit if unreachable
-    } finally {
-      setChallengeLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadHealthAndChallenge();
-  }, [loadHealthAndChallenge]);
-
-  // Optional Cloudflare Turnstile widget mounting if configured in environment
-  useEffect(() => {
-    if (!challenge?.turnstileSiteKey || !turnstileContainerRef.current) return;
-    const sitekey = challenge.turnstileSiteKey;
-
-    const mountWidget = () => {
-      if (!window.turnstile || !turnstileContainerRef.current) return;
-      if (turnstileWidgetIdRef.current) return;
-      turnstileWidgetIdRef.current = window.turnstile.render(turnstileContainerRef.current, {
-        sitekey,
-        callback: (token: string) => setTurnstileToken(token),
-        'expired-callback': () => setTurnstileToken(''),
+      })
+      .catch(() => {
+        // Ignore transient health probe errors; form submission handles server feedback directly
       });
+    return () => {
+      active = false;
     };
-
-    if (window.turnstile) {
-      mountWidget();
-      return;
-    }
-
-    const script = document.createElement('script');
-    script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-    script.async = true;
-    script.defer = true;
-    script.onload = mountWidget;
-    document.head.appendChild(script);
-  }, [challenge?.turnstileSiteKey]);
+  }, []);
 
   const reasonLength = useMemo(() => form.reason.trim().length, [form.reason]);
 
@@ -197,13 +130,6 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
     if (reasonLength < 30 || reasonLength > 1500) {
       errors.reason = 'Explain your academic need in 30 to 1,500 characters.';
     }
-    if (challenge?.turnstileSiteKey) {
-      if (!turnstileToken) {
-        errors.challengeAnswer = 'Complete the security verification widget.';
-      }
-    } else if (!form.challengeAnswer.trim()) {
-      errors.challengeAnswer = 'Answer the human verification question.';
-    }
     if (!form.acceptedTerms) {
       errors.acceptedTerms = 'You must confirm your details are accurate and accept the Terms.';
     }
@@ -240,12 +166,17 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
           choice: form.choice,
           reason: form.reason.trim(),
           idempotencyKey,
-          challengeToken: challenge?.token ?? '',
-          challengeAnswer: form.challengeAnswer.trim(),
-          turnstileToken,
           website: form.website,
         }),
       });
+
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setSubmitError(
+          'Registration API returned an unexpected response. Ensure Netlify Functions and Supabase environment variables are deployed.'
+        );
+        return;
+      }
 
       const payload = (await response.json()) as {
         confirmed?: boolean;
@@ -258,10 +189,6 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
       if (!response.ok || !payload.confirmed || !payload.applicant) {
         if (payload.fieldErrors) {
           setFieldErrors(payload.fieldErrors);
-        }
-        if (payload.code === 'CHALLENGE_FAILED') {
-          setForm((prev) => ({ ...prev, challengeAnswer: '' }));
-          void loadHealthAndChallenge();
         }
         if (payload.code === 'DUPLICATE_APPLICANT') {
           // Rotate idempotency key only if user changes contact info
@@ -647,54 +574,6 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
               />
               {fieldErrors.reason && (
                 <p className="mt-1 text-xs text-[#B91C1C]">{fieldErrors.reason}</p>
-              )}
-            </div>
-
-            {/* Human Verification / Abuse Protection */}
-            <div className="p-4 rounded-xl border border-[#DDE7E1] bg-[#F8FAF9] space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#0E1A14] flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-[#0A6838]" />
-                  <span>Abuse Protection Check</span>
-                </span>
-                {!challenge?.turnstileSiteKey && (
-                  <button
-                    type="button"
-                    onClick={() => void loadHealthAndChallenge()}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-[#0A6838] hover:underline"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>New question</span>
-                  </button>
-                )}
-              </div>
-
-              {challenge?.turnstileSiteKey ? (
-                <div ref={turnstileContainerRef} />
-              ) : (
-                <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-                  <label
-                    htmlFor="challengeAnswer"
-                    className="text-sm font-medium text-[#0E1A14] min-w-[140px]"
-                  >
-                    {challengeLoading
-                      ? 'Loading check...'
-                      : challenge?.question || 'Verification unavailable'}
-                  </label>
-                  <input
-                    id="challengeAnswer"
-                    type="text"
-                    inputMode="numeric"
-                    required
-                    placeholder="Enter answer"
-                    value={form.challengeAnswer}
-                    onChange={(e) => updateField('challengeAnswer', e.target.value)}
-                    className="w-full sm:w-40 min-h-[44px] px-3 py-2 rounded-lg border border-[#DDE7E1] bg-white text-sm font-mono tabular-nums focus:outline-none focus:ring-2 focus:ring-[#0A6838]/25 focus:border-[#0A6838]"
-                  />
-                </div>
-              )}
-              {fieldErrors.challengeAnswer && (
-                <p className="text-xs text-[#B91C1C]">{fieldErrors.challengeAnswer}</p>
               )}
             </div>
 

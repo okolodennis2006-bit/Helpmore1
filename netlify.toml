@@ -2,11 +2,32 @@
   command = "npm run build"
   publish = "dist"
 
-# Proxy /api/* requests to your deployed Node/Express backend (Render, Railway, Cloud Run, etc.)
-# Replace https://YOUR-API-ORIGIN.example.com with your live backend URL before deploying.
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+# Route API requests directly to Netlify Functions
 [[redirects]]
-  from = "/api/*"
-  to = "https://YOUR-API-ORIGIN.example.com/api/:splat"
+  from = "/api/health"
+  to = "/.netlify/functions/health"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/challenge"
+  to = "/.netlify/functions/challenge"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/register"
+  to = "/.netlify/functions/register"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/admin/*"
+  to = "/.netlify/functions/admin/:splat"
   status = 200
   force = true
 
