@@ -33,8 +33,22 @@ function normalizeSupabaseUrl(raw: string): string {
   return cleaned;
 }
 
-const SUPABASE_URL = normalizeSupabaseUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '');
-const SUPABASE_SERVICE_ROLE_KEY = cleanEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
+const SUPABASE_URL = normalizeSupabaseUrl(
+  process.env.SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    ''
+);
+const SUPABASE_SERVICE_ROLE_KEY = cleanEnv(
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SERVICE_KEY ||
+    process.env.SUPABASE_SECRET_KEY
+);
+const SUPABASE_ANON_KEY = cleanEnv(
+  process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+);
 const TURNSTILE_SECRET_KEY = cleanEnv(process.env.TURNSTILE_SECRET_KEY);
 const VITE_TURNSTILE_SITE_KEY = cleanEnv(process.env.VITE_TURNSTILE_SITE_KEY);
 
@@ -78,6 +92,16 @@ function isServerSupabaseConfigured(): boolean {
     !SUPABASE_URL.includes('YOUR_PROJECT') &&
     SUPABASE_SERVICE_ROLE_KEY.length > 20 &&
     !SUPABASE_SERVICE_ROLE_KEY.includes('YOUR_SERVICE_ROLE')
+  );
+}
+
+function isPublicInsertConfigured(): boolean {
+  if (isServerSupabaseConfigured()) return true;
+  return (
+    SUPABASE_URL.startsWith('https://') &&
+    !SUPABASE_URL.includes('YOUR_PROJECT') &&
+    SUPABASE_ANON_KEY.length > 20 &&
+    !SUPABASE_ANON_KEY.includes('YOUR_ANON_KEY')
   );
 }
 
@@ -187,6 +211,27 @@ function getSupabaseAdmin(): SupabaseClient | null {
     });
   }
   return cachedAdminClient;
+}
+
+let cachedPublicClient: SupabaseClient | null = null;
+function getSupabasePublicClient(): SupabaseClient | null {
+  if (
+    !SUPABASE_URL.startsWith('https://') ||
+    SUPABASE_URL.includes('YOUR_PROJECT') ||
+    SUPABASE_ANON_KEY.length <= 20 ||
+    SUPABASE_ANON_KEY.includes('YOUR_ANON_KEY')
+  ) {
+    return null;
+  }
+  if (!cachedPublicClient) {
+    cachedPublicClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    });
+  }
+  return cachedPublicClient;
 }
 
 // ---------------------------------------------------------------------------
@@ -485,11 +530,12 @@ async function startServer(): Promise<void> {
 
   // Health & configuration readiness endpoint (never exposes secrets)
   app.get('/api/health', async (_req, res) => {
-    const configured = isServerSupabaseConfigured();
+    const adminConfigured = isServerSupabaseConfigured();
+    const configured = isPublicInsertConfigured();
     let schemaReady = false;
     let schemaIssue: string | null = null;
 
-    if (configured) {
+    if (adminConfigured) {
       const supabaseAdmin = getSupabaseAdmin();
       if (supabaseAdmin) {
         const { error } = await supabaseAdmin
@@ -503,11 +549,23 @@ async function startServer(): Promise<void> {
           schemaIssue = diag.message;
         }
       }
+    } else if (configured) {
+      const supabasePublic = getSupabasePublicClient();
+      if (supabasePublic) {
+        const { error } = await supabasePublic.from('applicants').select('id').limit(1);
+        if (!error) {
+          schemaReady = true;
+        } else {
+          const diag = diagnoseSupabaseError(error);
+          schemaIssue = diag.message;
+        }
+      }
     }
 
     res.json({
       ok: true,
       supabaseConfigured: configured,
+      adminConfigured,
       schemaReady,
       schemaIssue,
       turnstileConfigured: Boolean(TURNSTILE_SECRET_KEY && VITE_TURNSTILE_SITE_KEY),
@@ -626,19 +684,96 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    // 4. Require confirmed Supabase configuration (NEVER fabricate success)
+    // 3. Confirm Supabase configuration (NEVER fabricate success)
     const supabaseAdmin = getSupabaseAdmin();
-    if (!supabaseAdmin) {
+    const supabasePublic = supabaseAdmin ? null : getSupabasePublicClient();
+
+    if (!supabaseAdmin && !supabasePublic) {
       res.status(503).json({
         error:
-          'Registration database is not connected yet. Configure SUPABASE_URL, VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY and apply the SQL migrations before accepting live applications.',
+          'Registration database is not connected yet. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_ANON_KEY) and apply the SQL migrations before accepting live applications.',
         code: 'SUPABASE_NOT_CONFIGURED',
       });
       return;
     }
 
-    // 5. Idempotency check: return confirmed record if this exact submission key already succeeded
-    const { data: existingIdempotent, error: idempError } = await supabaseAdmin
+    if (!supabaseAdmin && supabasePublic) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const applicationRef = generateApplicationRef();
+        const createdAt = new Date().toISOString();
+        const { error } = await supabasePublic.from('applicants').insert({
+          application_ref: applicationRef,
+          full_name: fullName,
+          school,
+          matric_no: matricNoRaw.length > 0 ? matricNoRaw : null,
+          course,
+          level,
+          phone: phoneRaw,
+          whatsapp: whatsappRaw,
+          phone_normalized: phoneNormalized,
+          whatsapp_normalized: whatsappNormalized,
+          state,
+          choice,
+          reason,
+          status: 'pending',
+          idempotency_key: idempotencyKey,
+        });
+
+        if (!error) {
+          res.status(201).json({
+            confirmed: true,
+            idempotentReplay: false,
+            applicant: {
+              application_ref: applicationRef,
+              full_name: fullName,
+              school,
+              choice,
+              status: 'pending',
+              created_at: createdAt,
+            },
+          });
+          return;
+        }
+
+        if (error.code === '23505') {
+          const msg = `${error.message} ${error.details ?? ''}`;
+          if (msg.includes('application_ref')) continue;
+          if (msg.includes('idempotency_key')) {
+            res.status(200).json({
+              confirmed: true,
+              idempotentReplay: true,
+              applicant: {
+                application_ref: applicationRef,
+                full_name: fullName,
+                school,
+                choice,
+                status: 'pending',
+                created_at: createdAt,
+              },
+            });
+            return;
+          }
+          res.status(409).json({
+            error:
+              'An application using this phone number or WhatsApp number is already registered. Only one submission per student is permitted.',
+            code: 'DUPLICATE_APPLICANT',
+          });
+          return;
+        }
+
+        const diag = diagnoseSupabaseError(error);
+        res.status(diag.status).json({ error: diag.message });
+        return;
+      }
+
+      res.status(500).json({ error: 'Could not allocate a unique application reference.' });
+      return;
+    }
+
+    const adminClient = supabaseAdmin!;
+
+    // 4. Idempotency check: return confirmed record if this exact submission key already succeeded
+    const { data: existingIdempotent, error: idempError } = await adminClient
       .from('applicants')
       .select('application_ref, full_name, school, choice, status, created_at')
       .eq('idempotency_key', idempotencyKey)
@@ -664,11 +799,11 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    // 6. Insert into PostgreSQL with collision retry on application_ref
+    // 5. Insert into PostgreSQL with collision retry on application_ref
     let insertedRecord: Record<string, unknown> | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       const applicationRef = generateApplicationRef();
-      const { data, error } = await supabaseAdmin
+      const { data, error } = await adminClient
         .from('applicants')
         .insert({
           application_ref: applicationRef,
@@ -701,7 +836,7 @@ async function startServer(): Promise<void> {
           continue; // retry reference generation
         }
         if (msg.includes('idempotency_key')) {
-          const { data: raceRow } = await supabaseAdmin
+          const { data: raceRow } = await adminClient
             .from('applicants')
             .select('application_ref, full_name, school, choice, status, created_at')
             .eq('idempotency_key', idempotencyKey)

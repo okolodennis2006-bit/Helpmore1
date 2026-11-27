@@ -35,17 +35,26 @@ export function normalizeSupabaseUrl(raw: string): string {
 }
 
 export const SUPABASE_URL = normalizeSupabaseUrl(
-  process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ''
+  process.env.SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    ''
 );
-export const SUPABASE_SERVICE_ROLE_KEY = cleanEnv(process.env.SUPABASE_SERVICE_ROLE_KEY);
+export const SUPABASE_SERVICE_ROLE_KEY = cleanEnv(
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SERVICE_KEY ||
+    process.env.SUPABASE_SECRET_KEY
+);
+export const SUPABASE_ANON_KEY = cleanEnv(
+  process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+);
 export const TURNSTILE_SECRET_KEY = cleanEnv(process.env.TURNSTILE_SECRET_KEY);
 export const VITE_TURNSTILE_SITE_KEY = cleanEnv(process.env.VITE_TURNSTILE_SITE_KEY);
 
 /**
  * Deterministic challenge signing key across stateless serverless invocations.
- * Uses CHALLENGE_HMAC_SECRET if provided, otherwise derives a stable HMAC key
- * from SUPABASE_SERVICE_ROLE_KEY (or site config) so separate Lambda instances
- * always validate tokens issued by other instances.
  */
 function resolveChallengeSecret(): string {
   const explicit = cleanEnv(process.env.CHALLENGE_HMAC_SECRET);
@@ -79,6 +88,16 @@ export function isServerSupabaseConfigured(): boolean {
   );
 }
 
+export function isPublicInsertConfigured(): boolean {
+  if (isServerSupabaseConfigured()) return true;
+  return (
+    SUPABASE_URL.startsWith('https://') &&
+    !SUPABASE_URL.includes('YOUR_PROJECT') &&
+    SUPABASE_ANON_KEY.length > 20 &&
+    !SUPABASE_ANON_KEY.includes('YOUR_ANON_KEY')
+  );
+}
+
 let cachedAdminClient: SupabaseClient | null = null;
 export function getSupabaseAdmin(): SupabaseClient | null {
   if (!isServerSupabaseConfigured()) return null;
@@ -88,6 +107,24 @@ export function getSupabaseAdmin(): SupabaseClient | null {
     });
   }
   return cachedAdminClient;
+}
+
+let cachedPublicClient: SupabaseClient | null = null;
+export function getSupabasePublicClient(): SupabaseClient | null {
+  if (
+    !SUPABASE_URL.startsWith('https://') ||
+    SUPABASE_URL.includes('YOUR_PROJECT') ||
+    SUPABASE_ANON_KEY.length <= 20 ||
+    SUPABASE_ANON_KEY.includes('YOUR_ANON_KEY')
+  ) {
+    return null;
+  }
+  if (!cachedPublicClient) {
+    cachedPublicClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+  }
+  return cachedPublicClient;
 }
 
 function getJwtRole(key: string): string | null {

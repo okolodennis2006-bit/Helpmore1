@@ -9,6 +9,7 @@ import {
   diagnoseSupabaseError,
   generateApplicationRef,
   getSupabaseAdmin,
+  getSupabasePublicClient,
   jsonResponse,
   parseJsonBody,
   type NetlifyEvent,
@@ -88,18 +89,91 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
     });
   }
 
-  // 4. Confirm Supabase configuration
+  // 3. Confirm Supabase configuration
   const supabaseAdmin = getSupabaseAdmin();
-  if (!supabaseAdmin) {
+  const supabasePublic = supabaseAdmin ? null : getSupabasePublicClient();
+
+  if (!supabaseAdmin && !supabasePublic) {
     return jsonResponse(503, {
       error:
-        'Registration database is not connected yet. Configure SUPABASE_URL, VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY in Netlify Environment Variables.',
+        'Registration database is not connected yet. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_ANON_KEY) in Netlify Environment Variables.',
       code: 'SUPABASE_NOT_CONFIGURED',
     });
   }
 
-  // 5. Idempotency check
-  const { data: existingIdempotent, error: idempError } = await supabaseAdmin
+  if (!supabaseAdmin && supabasePublic) {
+    // Public RLS INSERT-only mode (anon key cannot SELECT from applicants)
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const applicationRef = generateApplicationRef();
+      const createdAt = new Date().toISOString();
+      const { error } = await supabasePublic.from('applicants').insert({
+        application_ref: applicationRef,
+        full_name: fullName,
+        school,
+        matric_no: matricNoRaw.length > 0 ? matricNoRaw : null,
+        course,
+        level,
+        phone: phoneRaw,
+        whatsapp: whatsappRaw,
+        phone_normalized: phoneNormalized,
+        whatsapp_normalized: whatsappNormalized,
+        state,
+        choice,
+        reason,
+        status: 'pending',
+        idempotency_key: idempotencyKey,
+      });
+
+      if (!error) {
+        return jsonResponse(201, {
+          confirmed: true,
+          idempotentReplay: false,
+          applicant: {
+            application_ref: applicationRef,
+            full_name: fullName,
+            school,
+            choice,
+            status: 'pending',
+            created_at: createdAt,
+          },
+        });
+      }
+
+      if (error.code === '23505') {
+        const msg = `${error.message} ${error.details ?? ''}`;
+        if (msg.includes('application_ref')) continue;
+        if (msg.includes('idempotency_key')) {
+          return jsonResponse(200, {
+            confirmed: true,
+            idempotentReplay: true,
+            applicant: {
+              application_ref: applicationRef,
+              full_name: fullName,
+              school,
+              choice,
+              status: 'pending',
+              created_at: createdAt,
+            },
+          });
+        }
+        return jsonResponse(409, {
+          error:
+            'An application using this phone number or WhatsApp number is already registered. Only one submission per student is permitted.',
+          code: 'DUPLICATE_APPLICANT',
+        });
+      }
+
+      const diag = diagnoseSupabaseError(error);
+      return jsonResponse(diag.status, { error: diag.message });
+    }
+
+    return jsonResponse(500, { error: 'Could not allocate a unique application reference.' });
+  }
+
+  const adminClient = supabaseAdmin!;
+
+  // 4. Idempotency check
+  const { data: existingIdempotent, error: idempError } = await adminClient
     .from('applicants')
     .select('application_ref, full_name, school, choice, status, created_at')
     .eq('idempotency_key', idempotencyKey)
@@ -118,11 +192,11 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
     });
   }
 
-  // 6. Insert into PostgreSQL
+  // 5. Insert into PostgreSQL
   let insertedRecord: Record<string, unknown> | null = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     const applicationRef = generateApplicationRef();
-    const { data, error } = await supabaseAdmin
+    const { data, error } = await adminClient
       .from('applicants')
       .insert({
         application_ref: applicationRef,
@@ -153,7 +227,7 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
       const msg = `${error.message} ${error.details ?? ''}`;
       if (msg.includes('application_ref')) continue;
       if (msg.includes('idempotency_key')) {
-        const { data: raceRow } = await supabaseAdmin
+        const { data: raceRow } = await adminClient
           .from('applicants')
           .select('application_ref, full_name, school, choice, status, created_at')
           .eq('idempotency_key', idempotencyKey)

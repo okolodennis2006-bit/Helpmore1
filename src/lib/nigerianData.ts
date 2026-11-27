@@ -123,3 +123,14 @@ export function isValidUuid(value: string): boolean {
     value
   );
 }
+
+export function generateBrowserApplicationRef(): string {
+  const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let code = '';
+  for (let i = 0; i < 8; i++) {
+    code += alphabet[bytes[i] % alphabet.length];
+  }
+  return `HMG-2026-${code}`;
+}

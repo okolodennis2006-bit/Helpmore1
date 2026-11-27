@@ -3,6 +3,8 @@ import {
   VITE_TURNSTILE_SITE_KEY,
   diagnoseSupabaseError,
   getSupabaseAdmin,
+  getSupabasePublicClient,
+  isPublicInsertConfigured,
   isServerSupabaseConfigured,
   jsonResponse,
   type NetlifyEvent,
@@ -14,11 +16,12 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
     return jsonResponse(405, { error: 'Method not allowed.' });
   }
 
-  const configured = isServerSupabaseConfigured();
+  const adminConfigured = isServerSupabaseConfigured();
+  const configured = isPublicInsertConfigured();
   let schemaReady = false;
   let schemaIssue: string | null = null;
 
-  if (configured) {
+  if (adminConfigured) {
     const supabaseAdmin = getSupabaseAdmin();
     if (supabaseAdmin) {
       const { error } = await supabaseAdmin
@@ -32,11 +35,23 @@ export async function handler(event: NetlifyEvent): Promise<NetlifyResponse> {
         schemaIssue = diag.message;
       }
     }
+  } else if (configured) {
+    const supabasePublic = getSupabasePublicClient();
+    if (supabasePublic) {
+      const { error } = await supabasePublic.from('applicants').select('id').limit(1);
+      if (!error) {
+        schemaReady = true;
+      } else {
+        const diag = diagnoseSupabaseError(error);
+        schemaIssue = diag.message;
+      }
+    }
   }
 
   return jsonResponse(200, {
     ok: true,
     supabaseConfigured: configured,
+    adminConfigured,
     schemaReady,
     schemaIssue,
     turnstileConfigured: Boolean(TURNSTILE_SECRET_KEY && VITE_TURNSTILE_SITE_KEY),

@@ -11,9 +11,11 @@ import {
   NIGERIAN_INSTITUTIONS_SAMPLE,
   NIGERIAN_STATES,
   SUPPORT_CHOICES,
+  generateBrowserApplicationRef,
   normalizeNigerianPhone,
   type SupportChoice,
 } from '../lib/nigerianData';
+import { getSupabaseBrowserClient, isSupabaseClientConfigured } from '../lib/supabaseClient';
 import type { AppRoute, ConfirmedApplicantReceipt } from '../types/app';
 
 interface RegistrationPageProps {
@@ -64,21 +66,54 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
 
   useEffect(() => {
     let active = true;
+    const browserReady = isSupabaseClientConfigured();
+
     fetch('/api/health', { cache: 'no-store' })
       .then(async (healthRes) => {
         const healthType = healthRes.headers.get('content-type') || '';
-        if (!healthRes.ok || !healthType.includes('application/json')) return;
+        if (!healthRes.ok || !healthType.includes('application/json')) {
+          if (active && browserReady) {
+            setDbReady(true);
+          }
+          return;
+        }
         const health = (await healthRes.json()) as {
           supabaseConfigured?: boolean;
           schemaReady?: boolean;
           schemaIssue?: string | null;
         };
         if (!active) return;
-        setDbReady(Boolean(health.supabaseConfigured));
+
+        if (health.supabaseConfigured) {
+          setDbReady(true);
+          setSchemaIssue(health.schemaIssue ?? null);
+          return;
+        }
+
+        if (browserReady) {
+          setDbReady(true);
+          const client = getSupabaseBrowserClient();
+          if (client) {
+            const { error } = await client.from('applicants').select('id').limit(1);
+            if (!active) return;
+            if (error && (error.code === '42P01' || error.code === 'PGRST205')) {
+              setSchemaIssue(
+                'Database table "public.applicants" was not found. Run the SQL migration script in the Supabase SQL Editor.'
+              );
+            } else {
+              setSchemaIssue(null);
+            }
+          }
+          return;
+        }
+
+        setDbReady(false);
         setSchemaIssue(health.schemaIssue ?? null);
       })
       .catch(() => {
-        // Ignore transient health probe errors; form submission handles server feedback directly
+        if (active && browserReady) {
+          setDbReady(true);
+        }
       });
     return () => {
       active = false;
@@ -136,6 +171,86 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
     return errors;
   };
 
+  const submitDirectViaPublicRls = async (): Promise<boolean> => {
+    const client = getSupabaseBrowserClient();
+    if (!client) return false;
+
+    const phoneNormalized = normalizeNigerianPhone(form.phone.trim());
+    const whatsappNormalized = normalizeNigerianPhone(form.whatsapp.trim());
+    if (!phoneNormalized || !whatsappNormalized || !form.choice) {
+      setSubmitError('Please review your phone numbers and support choice.');
+      return true;
+    }
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const applicationRef = generateBrowserApplicationRef();
+      const createdAt = new Date().toISOString();
+      const { error } = await client.from('applicants').insert({
+        application_ref: applicationRef,
+        full_name: form.fullName.trim(),
+        school: form.school.trim(),
+        matric_no: form.matricNo.trim().length > 0 ? form.matricNo.trim() : null,
+        course: form.course.trim(),
+        level: form.level,
+        phone: form.phone.trim(),
+        whatsapp: form.whatsapp.trim(),
+        phone_normalized: phoneNormalized,
+        whatsapp_normalized: whatsappNormalized,
+        state: form.state,
+        choice: form.choice,
+        reason: form.reason.trim(),
+        status: 'pending',
+        idempotency_key: idempotencyKey,
+      });
+
+      if (!error) {
+        onSuccess({
+          application_ref: applicationRef,
+          full_name: form.fullName.trim(),
+          school: form.school.trim(),
+          choice: form.choice,
+          status: 'pending',
+          created_at: createdAt,
+        });
+        return true;
+      }
+
+      if (error.code === '23505') {
+        const msg = `${error.message} ${error.details ?? ''}`;
+        if (msg.includes('application_ref')) continue;
+        if (msg.includes('idempotency_key')) {
+          onSuccess({
+            application_ref: applicationRef,
+            full_name: form.fullName.trim(),
+            school: form.school.trim(),
+            choice: form.choice,
+            status: 'pending',
+            created_at: createdAt,
+          });
+          return true;
+        }
+        setIdempotencyKey(crypto.randomUUID());
+        setSubmitError(
+          'An application using this phone number or WhatsApp number is already registered. Only one submission per student is permitted.'
+        );
+        return true;
+      }
+
+      if (error.code === '42P01' || error.code === 'PGRST205') {
+        setSubmitError(
+          'Database table "public.applicants" was not found. Please run the SQL migration script in Supabase SQL Editor.'
+        );
+        return true;
+      }
+
+      setSubmitError(error.message || 'Database rejected the registration. Please check your entries.');
+      return true;
+    }
+
+    setSubmitError('Could not allocate a unique application reference. Please try again.');
+    return true;
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
@@ -172,6 +287,7 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
 
       const contentType = response.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
+        if (await submitDirectViaPublicRls()) return;
         setSubmitError(
           'Registration API returned an unexpected response. Ensure Netlify Functions and Supabase environment variables are deployed.'
         );
@@ -185,6 +301,10 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
         fieldErrors?: Record<string, string>;
         applicant?: ConfirmedApplicantReceipt;
       };
+
+      if (payload.code === 'SUPABASE_NOT_CONFIGURED') {
+        if (await submitDirectViaPublicRls()) return;
+      }
 
       if (!response.ok || !payload.confirmed || !payload.applicant) {
         if (payload.fieldErrors) {
@@ -201,6 +321,7 @@ export function RegistrationPage({ onNavigate, onSuccess }: RegistrationPageProp
       // Confirmed database insertion succeeded
       onSuccess(payload.applicant);
     } catch {
+      if (await submitDirectViaPublicRls()) return;
       setSubmitError(
         'Network error while contacting the registration server. Your previous key is preserved so you can safely retry without creating duplicates.'
       );
