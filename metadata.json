@@ -1,0 +1,6 @@
+{
+  "name": "HELPMORE GLOBAL",
+  "description": "Nigerian student empowerment platform for Laptop and ₦175,000 Grant registration, waitlist tracking, and auditable random selection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
